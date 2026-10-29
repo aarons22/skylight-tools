@@ -129,6 +129,7 @@ $HOME/.local/bin/skylight-mcp --help
 |---------|-------------|
 | `skylight-mcp setup` | Interactive credential and port setup |
 | `skylight-mcp run` | Run the MCP server in the foreground |
+| `skylight-mcp stdio` | Run the MCP server over stdio for local MCP clients such as Codex |
 | `skylight-mcp install` | Install as a macOS LaunchAgent (background service) |
 | `skylight-mcp uninstall` | Remove the LaunchAgent |
 | `skylight-mcp status` | Check LaunchAgent status |

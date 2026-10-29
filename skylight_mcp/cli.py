@@ -171,6 +171,13 @@ def cmd_run(_: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_stdio(_: argparse.Namespace) -> int:
+    from .server import mcp
+
+    mcp.run(transport="stdio")
+    return 0
+
+
 def create_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="skylight-mcp",
@@ -186,6 +193,7 @@ def create_parser() -> argparse.ArgumentParser:
     setup_parser.add_argument("--port", type=int, help="Local MCP port")
 
     subparsers.add_parser("run", help="Run MCP server in foreground")
+    subparsers.add_parser("stdio", help="Run MCP server over stdio for local clients")
     subparsers.add_parser("install", help="Install LaunchAgent")
     subparsers.add_parser("uninstall", help="Uninstall LaunchAgent")
 
@@ -208,6 +216,7 @@ def main() -> int:
     handlers = {
         "setup": cmd_setup,
         "run": cmd_run,
+        "stdio": cmd_stdio,
         "install": cmd_install,
         "uninstall": cmd_uninstall,
         "status": cmd_status,
