@@ -2,11 +2,16 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import secrets
 import time
+from base64 import urlsafe_b64encode
 from dataclasses import dataclass
 from datetime import date
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 
@@ -90,18 +95,91 @@ class SkylightClient:
         except Exception:
             return None
 
+    def _do_login(self) -> SkylightAuth:
+        code_verifier = secrets.token_urlsafe(48)
+        code_challenge = urlsafe_b64encode(sha256(code_verifier.encode()).digest()).rstrip(b"=").decode()
+        login_page = self._client.get("https://app.ourskylight.com/auth/session/new")
+        login_page.raise_for_status()
+        match = re.search(r'<meta name="csrf-token" content="([^"]+)"', login_page.text)
+        if not match:
+            raise ValueError("Could not find the Skylight login token")
+
+        login = self._client.post(
+            "https://app.ourskylight.com/auth/session",
+            data={
+                "authenticity_token": match.group(1),
+                "email": self.email,
+                "password": self.password,
+            },
+            headers={
+                "User-Agent": "SkylightMobile (web)",
+                "Referer": "https://app.ourskylight.com/auth/session/new",
+            },
+            follow_redirects=True,
+        )
+        login.raise_for_status()
+
+        authorize = self._client.get(
+            "https://app.ourskylight.com/oauth/authorize",
+            params={
+                "client_id": self.CLIENT_ID,
+                "redirect_uri": "https://ourskylight.com/welcome",
+                "response_type": "code",
+                "scope": "everything",
+                "code_challenge": code_challenge,
+                "code_challenge_method": "S256",
+            },
+            headers={"User-Agent": "SkylightMobile (web)"},
+            follow_redirects=False,
+        )
+        code = ""
+        for _ in range(10):
+            location = authorize.headers.get("Location", "")
+            code = parse_qs(urlparse(location).query).get("code", [""])[0]
+            if code:
+                break
+            if not location or authorize.status_code not in (301, 302, 303, 307, 308):
+                raise ValueError("Skylight login did not return an authorization code; check credentials")
+            authorize = self._client.get(urljoin(str(authorize.request.url), location), follow_redirects=False)
+        if not code:
+            raise ValueError("Skylight login redirected too many times")
+
+        token_response = self._client.post(
+            self.OAUTH_URL,
+            data={
+                "grant_type": "authorization_code",
+                "client_id": self.CLIENT_ID,
+                "code": code,
+                "redirect_uri": "https://ourskylight.com/welcome",
+                "scope": "everything",
+                "code_verifier": code_verifier,
+            },
+            headers={"User-Agent": "SkylightMobile (web)"},
+        )
+        token_response.raise_for_status()
+        data = token_response.json()
+        if not data.get("access_token"):
+            raise ValueError("Skylight token response is missing an access token")
+        auth = SkylightAuth(
+            access_token=data["access_token"],
+            refresh_token=data.get("refresh_token", ""),
+        )
+        self._cache_token(auth, expires_in=data.get("expires_in", 7200))
+        return auth
+
     def _ensure_auth(self) -> SkylightAuth:
         if self._auth:
+            return self._auth
+        token = os.getenv("SKYLIGHT_TOKEN")
+        if token:
+            self._auth = SkylightAuth(access_token=token, refresh_token="")
             return self._auth
         cached = self._load_cached_token()
         if cached:
             self._auth = cached
             return cached
-        raise ValueError(
-            "No valid Skylight token found. Log in via the Skylight web app, then export the "
-            "Bearer token to SKYLIGHT_TOKEN or update the token cache at "
-            f"{self.token_cache_path}."
-        )
+        self._auth = self._do_login()
+        return self._auth
 
     def _request(
         self,
