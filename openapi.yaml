@@ -16,8 +16,17 @@ info:
     3. `POST /oauth/token` — exchange the authorization code for a Bearer token.
     4. All API calls use `Authorization: Bearer <access_token>`.
 
-    Tokens expire in 7200 seconds. Use the `refresh_token` with
+    Access tokens expire in 86400 seconds (24 hours). Use the `refresh_token` with
     `grant_type=refresh_token` at `POST /oauth/token` to renew without re-logging in.
+    Refresh tokens rotate: each successful refresh returns a new refresh token and
+    immediately revokes the one that was used (reusing it returns `invalid_grant`).
+    The previous access token keeps working until it expires.
+
+    ## Date ranges
+
+    `date_max` is **exclusive** on `calendar_events` and `meals/sittings`
+    (`date_min == date_max` returns nothing; pass the day after the last day you want).
+    On `chores`, `after` and `before` are both inclusive.
 
     > Note: `api.ourskylight.com` does not resolve. `app.ourskylight.com` is the sole active host.
   version: 1.0.0
@@ -46,7 +55,7 @@ components:
           enum: [Bearer]
         expires_in:
           type: integer
-          description: Lifetime in seconds (7200)
+          description: Lifetime in seconds (86400)
         refresh_token:
           type: string
         scope:
@@ -382,58 +391,55 @@ components:
     ListItemAttributes:
       type: object
       properties:
-        name:
+        id:
+          type: integer
+        label:
           type: string
-        checked:
-          type: boolean
+        status:
+          type: string
+          enum: [pending, completed]
+        section:
+          type: string
+          nullable: true
+        position:
+          type: integer
         created_at:
           type: string
           format: date-time
-        updated_at:
-          type: string
-          format: date-time
+        draft:
+          type: boolean
 
     CreateListItemRequest:
       type: object
-      required: [data]
+      description: |
+        Flat body (not JSON:API). A JSON:API `{data: {attributes: {name}}}` body is
+        rejected with 422 "Label can't be blank".
+      required: [label]
       properties:
-        data:
-          type: object
-          required: [type, attributes]
-          properties:
-            type:
-              type: string
-              enum: [list_items]
-            attributes:
-              type: object
-              required: [name]
-              properties:
-                name:
-                  type: string
-                checked:
-                  type: boolean
-                  default: false
+        label:
+          type: string
+        status:
+          type: string
+          enum: [pending, completed]
+          default: pending
+        section:
+          type: string
+          nullable: true
 
     UpdateListItemRequest:
       type: object
-      required: [data]
+      description: |
+        Flat body (not JSON:API). Send only the fields to change. A JSON:API
+        `{data: {attributes: {name, checked}}}` body returns 200 but changes nothing.
       properties:
-        data:
-          type: object
-          required: [type, id, attributes]
-          properties:
-            type:
-              type: string
-              enum: [list_items]
-            id:
-              type: string
-            attributes:
-              type: object
-              properties:
-                name:
-                  type: string
-                checked:
-                  type: boolean
+        label:
+          type: string
+        status:
+          type: string
+          enum: [pending, completed]
+        section:
+          type: string
+          nullable: true
 
     BulkDestroyRequest:
       type: object
@@ -508,12 +514,17 @@ components:
           type: string
           description: Optional time (HH:MM)
         recurrence_set:
-          type: string
-          description: RRULE string (e.g. RRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=SA)
+          type: array
+          items:
+            type: string
+          description: |
+            Array of RRULE strings (e.g. ["RRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=SA"]).
+            A bare string is rejected with 422, and with `recurring_until` causes a 500.
+            Don't put UNTIL in the rule; use `recurring_until` and the server adds it.
         recurring_until:
           type: string
           format: date
-          description: End date for recurring chores (YYYY-MM-DD)
+          description: End date for recurring chores (YYYY-MM-DD). Required if the RRULE contains UNTIL.
 
     UpdateChoreRequest:
       type: object
@@ -527,9 +538,18 @@ components:
         start:
           type: string
           format: date
-        recurrence_set:
+        start_time:
           type: string
+          description: Time (HH:MM)
+        recurrence_set:
+          type: array
           nullable: true
+          items:
+            type: string
+          description: Array of RRULE strings, as in CreateChoreRequest
+        recurring_until:
+          type: string
+          format: date
         category_id:
           type: string
         routine:
@@ -873,7 +893,7 @@ paths:
           schema:
             type: string
             format: date
-          description: End date (YYYY-MM-DD)
+          description: End date (YYYY-MM-DD), exclusive
         - name: timezone
           in: query
           schema:
@@ -1227,7 +1247,14 @@ paths:
 
   /api/frames/{frameId}/chores/{choreId}:
     put:
-      summary: Update a chore (full object) or complete it
+      summary: Update a chore or set its status
+      description: |
+        Send only the fields to change. `{"status": "complete"}` completes a chore
+        (awarding its points); `{"status": "pending"}` undoes that.
+
+        Updating one occurrence of a repeating chore (composite ID) splits the
+        series: that occurrence and every later one become a new series with the
+        change, returned with a new ID.
       operationId: updateChore
       parameters:
         - name: frameId
@@ -1242,7 +1269,9 @@ paths:
             type: string
           description: |
             Non-recurring: numeric ID (e.g. 72279767).
-            Recurring instance: composite ID (e.g. 72279767-2026-03-21).
+            Recurring instance: composite ID (e.g. 72279767-2026-03-21, or
+            72279767-2026-03-21-0600 for a timed routine). The first occurrence of a
+            repeating chore has the bare series ID.
       requestBody:
         required: true
         content:
@@ -1260,6 +1289,11 @@ paths:
                 $ref: '#/components/schemas/JsonApiSingleResponse'
     delete:
       summary: Delete a chore
+      description: |
+        For a repeating chore, `apply_to=one` deletes one occurrence and
+        `apply_to=all` deletes the whole series (from an occurrence: that one and
+        later). For a one-time chore `apply_to` must be omitted; sending it returns
+        400 "one-time chores should not have a value for apply_to".
       operationId: deleteChore
       parameters:
         - name: frameId
@@ -1277,7 +1311,7 @@ paths:
           schema:
             type: string
             enum: [one, all]
-          description: Delete single instance (one) or entire series (all)
+          description: Delete single instance (one) or entire series (all). Repeating chores only.
       responses:
         '200':
           description: Deleted successfully
@@ -1377,6 +1411,66 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/JsonApiSingleResponse'
+    patch:
+      summary: Update a meal recipe
+      operationId: updateMealRecipe
+      description: PUT with the same body also works.
+      parameters:
+        - name: frameId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: recipeId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateMealRecipeRequest'
+      responses:
+        '200':
+          description: Updated meal recipe (JSON:API)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonApiSingleResponse'
+    delete:
+      summary: Delete a meal recipe
+      operationId: deleteMealRecipe
+      description: |
+        Deletes the recipe. Planned sittings that used it are not deleted
+        (`meta.deleted_sitting_ids` lists any that were).
+      parameters:
+        - name: frameId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: recipeId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  meta:
+                    type: object
+                    properties:
+                      deleted_sitting_ids:
+                        type: array
+                        items:
+                          type: integer
 
   /api/frames/{frameId}/meals/recipes/{recipeId}/add_to_grocery_list:
     post:
@@ -1424,7 +1518,7 @@ paths:
           schema:
             type: string
             format: date
-          description: End date (YYYY-MM-DD)
+          description: End date (YYYY-MM-DD), exclusive
         - name: include
           in: query
           schema:
@@ -1475,6 +1569,54 @@ paths:
                 $ref: '#/components/schemas/JsonApiListResponse'
 
   /api/frames/{frameId}/meals/sittings/{sittingId}/instances/{date}:
+    patch:
+      summary: Update a meal sitting instance
+      operationId: updateMealSitting
+      parameters:
+        - name: frameId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: sittingId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: date
+          in: path
+          required: true
+          schema:
+            type: string
+            format: date
+        - name: date_min
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: date_max
+          in: query
+          schema:
+            type: string
+            format: date
+          description: Exclusive
+        - name: include
+          in: query
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateMealSittingRequest'
+      responses:
+        '200':
+          description: Updated sitting (JSON:API)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonApiListResponse'
     delete:
       summary: Delete a meal sitting instance
       operationId: deleteMealSitting
