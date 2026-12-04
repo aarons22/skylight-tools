@@ -50,10 +50,13 @@ These files are hand-written and must be restored after any commandspec regenera
 
 ### Structure
 
-- `client.py` — `SkylightClient`: API calls, auth, frame resolution, name-to-ID resolvers with caching
-- `server.py` — `@mcp.tool()` definitions: thin wrappers, one per operation
+- `client.py` — `SkylightClient`: API calls, auth, frame resolution, name-to-ID resolvers with caching; module-level `login()` / `refresh()`
+- `server.py` — local server: `@mcp.tool()` definitions, thin wrappers, one per operation
 - `config.py` — `Settings` dataclass, TOML config, env var overrides
 - `cli.py` — `skylight-mcp` CLI: setup, run, install/uninstall LaunchAgent
+- `remote.py` — hosted server (FastMCP Cloud / Horizon, entrypoint `skylight_remote.py:mcp`): task-shaped tools, per-user Skylight sign-in
+- `oauth.py` — `SkylightOAuthProvider`: stateless OAuth server whose login page signs in to Skylight; Skylight tokens are sealed inside the MCP tokens
+- `tasks.py` — task-shaped operations used by `remote.py` (names instead of IDs, compact results)
 
 ### Architecture
 
@@ -63,7 +66,11 @@ Two-layer pattern:
 
 ### Auth Flow
 
-`email/password` → `POST /sessions` → `base64(user_id:user_token)` as `Token` header. Falls back to `Basic` auth on `app.ourskylight.com` if `api.ourskylight.com` fails.
+`email/password` → web login (`/auth/session`) → `/oauth/authorize` with PKCE → `POST /oauth/token` → `Authorization: Bearer <access_token>`. Access tokens last 24h; refresh tokens rotate (each refresh revokes the one used). See `API_REFERENCE.md`.
+
+### Hosted server
+
+Deployed on Prefect Horizon (FastMCP Cloud) as `skylight-mcp`: entrypoint `skylight_remote.py:mcp`, dependencies `pyproject.toml`, auth mode **passthrough**, secrets `SKYLIGHT_MCP_SECRET` and `SKYLIGHT_MCP_BASE_URL`. Run `python -m pytest tests` before deploying.
 
 ### Key Conventions
 

@@ -18,10 +18,12 @@ For high-level implementation patterns and sync logic, refer to `./CLAUDE.md`.
 - **Hash-Based Change Detection**: Compare recipe hashes to detect changes without downloading full data
 
 ### Skylight Key Findings
-- **Individual Deletion Broken**: Standard REST DELETE /items/{id} non-functional
+- **OAuth 2.0 + PKCE login**: Sign in on the web login page, then exchange an authorization code for a Bearer token (see Authentication)
+- **Tokens last 24 hours; refresh tokens rotate**: each refresh revokes the refresh token it used
+- **List items use flat `label`/`status` bodies**, not JSON:API `name`/`checked` (a JSON:API update returns 200 and changes nothing)
 - **Bulk Destroy Works**: Only `/list_items/bulk_destroy` endpoint functional for deletion
-- **JSON:API Format**: All requests/responses follow JSON:API specification
-- **Base64 Token Format**: Must encode as `base64(user_id:auth_token)`
+- **`date_max` is exclusive** on calendar events and meal sittings; chores' `after`/`before` are inclusive
+- **Chore `recurrence_set` is an array** of RRULE strings
 - **Frame-Scoped Operations**: All operations require correct frame_id
 
 ---
@@ -504,64 +506,62 @@ Authorization: Bearer <token>
 ## Skylight Calendar API
 
 ### Base URL
-- **Production**: `https://api.ourskylight.com/api`
-- **Authentication**: Base64-encoded token (userId:userToken)
+- **Production**: `https://app.ourskylight.com/api` (`api.ourskylight.com` no longer resolves)
+- **Authentication**: OAuth 2.0 Bearer token
+- Every request also sends `User-Agent: SkylightMobile (web)`
 
 ### Authentication
 
-#### Login
-**Request:**
+#### Login (OAuth 2.0 authorization code + PKCE)
+Use one cookie jar for the whole sequence.
+
+1. `GET https://app.ourskylight.com/auth/session/new` and read the CSRF token from
+   `<meta name="csrf-token" content="...">`.
+2. Post the credentials (form-encoded) without following redirects:
+   ```http
+   POST /auth/session
+   Content-Type: application/x-www-form-urlencoded
+
+   authenticity_token=<csrf>&email=user@example.com&password=...
+   ```
+   Success: `302` to `/auth/session/success`. Wrong email or password: `302` back to
+   `/auth/session/new`.
+3. Request an authorization code with a PKCE challenge, following redirects manually
+   until a `Location` carries `?code=`:
+   ```http
+   GET /oauth/authorize?client_id=skylight-mobile&redirect_uri=https://ourskylight.com/welcome
+       &response_type=code&scope=everything&code_challenge=<S256 challenge>&code_challenge_method=S256
+   ```
+4. Exchange it:
+   ```http
+   POST /oauth/token
+   Content-Type: application/x-www-form-urlencoded
+
+   grant_type=authorization_code&client_id=skylight-mobile&code=<code>
+   &redirect_uri=https://ourskylight.com/welcome&scope=everything&code_verifier=<verifier>
+   ```
+   Response: `{"access_token", "token_type": "Bearer", "expires_in": 86400, "refresh_token", "scope": "everything", "created_at"}`
+
+Send `Authorization: Bearer <access_token>` on API calls.
+
+#### Refresh
 ```http
-POST /sessions
-Content-Type: application/json
-User-Agent: SkylightMobile (web)
+POST /oauth/token
+Content-Type: application/x-www-form-urlencoded
 
-{
-  "email": "user@example.com",
-  "password": "password"
-}
+grant_type=refresh_token&client_id=skylight-mobile&refresh_token=<token>&scope=everything
 ```
-
-Note: body must be *flat* JSON — nesting under `"user"` key causes HTTP 500.
-
-**Response (JSON:API format):**
-```json
-{
-  "data": {
-    "id": "12345",
-    "type": "users",
-    "attributes": {
-      "token": "abc123xyz789..."
-    }
-  }
-}
-```
-
-**Usage:**
-- Extract: `user_id = data.id`, `token = data.attributes.token`
-- Encode as Base64: `12345:abc123xyz789` → `MTIzNDU6YWJjMTIzeHl6Nzg5`
-- Use in Authorization header: `Basic MTIzNDU6YWJjMTIzeHl6Nzg5`
-- All subsequent requests also require: `User-Agent: SkylightMobile (web)`
+Returns a new access token **and a new refresh token**. The refresh token that was sent
+is revoked at once (reusing it returns `400 invalid_grant`); the old access token keeps
+working until it expires.
 
 #### Get Frames
-**Request:**
 ```http
 GET /frames
-Authorization: Basic <base64_token>
-User-Agent: SkylightMobile (web)
+Authorization: Bearer <access_token>
 ```
-
-**Response:**
-```json
-{
-  "frames": [
-    {
-      "id": "frame123",
-      "name": "Smith Family Frame"
-    }
-  ]
-}
-```
+JSON:API list of `approved_viewer_frame` resources. Useful attributes: `name`,
+`timezone` (IANA), `apps` (e.g. `["calendar"]`), `feature_bundle`.
 
 ---
 
@@ -571,7 +571,7 @@ User-Agent: SkylightMobile (web)
 **Request:**
 ```http
 GET /frames/{frameId}/lists
-Authorization: Basic <base64_token>
+Authorization: Bearer <access_token>
 ```
 
 **Response (JSON:API format):**
@@ -579,13 +579,17 @@ Authorization: Basic <base64_token>
 {
   "data": [
     {
-      "id": "list456",
-      "type": "lists",
+      "id": "5302260",
+      "type": "list",
       "attributes": {
-        "name": "Grocery List",
-        "created_at": "2024-01-15T10:00:00Z",
-        "updated_at": "2024-01-15T10:00:00Z"
-      }
+        "label": "Grocery List",
+        "color": "#B6E085",
+        "kind": "shopping",
+        "hide_on_device": false,
+        "draft": false,
+        "default_grocery_list": true
+      },
+      "relationships": {"list_items": {"data": [{"id": "290674762", "type": "list_item"}]}}
     }
   ]
 }
@@ -594,86 +598,60 @@ Authorization: Basic <base64_token>
 #### Get List Items
 **Request:**
 ```http
-GET /frames/{frameId}/lists/{listId}/items
-Authorization: Basic <base64_token>
+GET /frames/{frameId}/lists/{listId}/list_items
+Authorization: Bearer <access_token>
 ```
+(`/lists/{listId}/items` returns 404.)
 
 **Response:**
 ```json
 {
   "data": [
     {
-      "id": "item789",
-      "type": "list_items",
+      "id": "290674762",
+      "type": "list_item",
       "attributes": {
-        "name": "Milk",
-        "checked": false,
-        "created_at": "2024-01-15T10:00:00Z",
-        "updated_at": "2024-01-15T10:00:00Z"
+        "id": 290674762,
+        "label": "Milk",
+        "status": "pending",
+        "section": null,
+        "position": 12,
+        "created_at": "2026-11-23T13:32:40.057Z",
+        "draft": false
       }
     }
   ]
 }
 ```
+`status` is `pending` or `completed`.
 
 #### Create List Item
-**Request:**
+**Request** (flat body, not JSON:API; a JSON:API body is rejected with 422 "Label can't be blank"):
 ```http
-POST /frames/{frameId}/lists/{listId}/items
-Authorization: Basic <base64_token>
+POST /frames/{frameId}/lists/{listId}/list_items
+Authorization: Bearer <access_token>
 Content-Type: application/json
 
-{
-  "data": {
-    "type": "list_items",
-    "attributes": {
-      "name": "Milk",
-      "checked": false
-    }
-  }
-}
+{"label": "Milk", "status": "pending", "section": null}
 ```
-
-**Response:**
-```json
-{
-  "data": {
-    "id": "new_item_id",
-    "type": "list_items",
-    "attributes": {
-      "name": "Milk",
-      "checked": false,
-      "created_at": "2024-01-15T10:05:00Z",
-      "updated_at": "2024-01-15T10:05:00Z"
-    }
-  }
-}
-```
+Response: the created `list_item` (JSON:API).
 
 #### Update List Item
-**Request:**
+**Request** (flat body; send only what changes):
 ```http
-PATCH /frames/{frameId}/lists/{listId}/items/{itemId}
-Authorization: Basic <base64_token>
+PATCH /frames/{frameId}/lists/{listId}/list_items/{itemId}
+Authorization: Bearer <access_token>
 Content-Type: application/json
 
-{
-  "data": {
-    "type": "list_items",
-    "id": "item789",
-    "attributes": {
-      "name": "Updated Milk",
-      "checked": true
-    }
-  }
-}
+{"label": "Oat milk", "status": "completed"}
 ```
+⚠️ A JSON:API body (`{"data": {"attributes": {"name", "checked"}}}`) returns 200 but changes nothing.
 
 #### Delete List Item (Individual - Non-functional)
 **Request:**
 ```http
 DELETE /frames/{frameId}/lists/{listId}/items/{itemId}
-Authorization: Basic <base64_token>
+Authorization: Bearer <access_token>
 ```
 
 **Status:** ❌ **NOT WORKING** - Endpoint exists but deletion does not occur
@@ -682,7 +660,7 @@ Authorization: Basic <base64_token>
 **Request:**
 ```http
 DELETE /frames/{frameId}/lists/{listId}/list_items/bulk_destroy
-Authorization: Basic <base64_token>
+Authorization: Bearer <access_token>
 Content-Type: application/json
 
 {
@@ -705,7 +683,7 @@ Content-Type: application/json
 **Request:**
 ```http
 GET /frames/{frameId}/meals/recipes?include=meal_category
-Authorization: Basic <base64_token>
+Authorization: Bearer <access_token>
 ```
 
 **Response:**
@@ -758,7 +736,7 @@ Authorization: Basic <base64_token>
 **Request:**
 ```http
 GET /frames/{frameId}/meals/recipes/{recipeId}?include=meal_category
-Authorization: Basic <base64_token>
+Authorization: Bearer <access_token>
 ```
 
 **Response:**
@@ -796,7 +774,7 @@ Authorization: Basic <base64_token>
 **Request:**
 ```http
 POST /frames/{frameId}/meals/recipes?include=meal_category
-Authorization: Basic <base64_token>
+Authorization: Bearer <access_token>
 Content-Type: application/json
 
 {
@@ -848,7 +826,7 @@ Content-Type: application/json
 **Request:**
 ```http
 POST /frames/{frameId}/meals/recipes/{recipeId}/add_to_grocery_list
-Authorization: Basic <base64_token>
+Authorization: Bearer <access_token>
 ```
 
 **Response:**
@@ -876,7 +854,7 @@ Authorization: Basic <base64_token>
 **Request:**
 ```http
 GET /frames/{frameId}/meals/categories
-Authorization: Basic <base64_token>
+Authorization: Bearer <access_token>
 ```
 
 **Response:**
@@ -928,10 +906,15 @@ Authorization: Basic <base64_token>
 ```
 
 #### Get Meal Sittings (Date Range)
+`date_max` is **exclusive**: `date_min=2026-12-20&date_max=2026-12-20` returns nothing; use
+`date_max=2026-12-21` for one day. Each sitting's `attributes.instances` lists the dates it
+falls on within the range. Calendar events (`GET /frames/{frameId}/calendar_events`) treat
+`date_max` the same way.
+
 **Request:**
 ```http
 GET /frames/{frameId}/meals/sittings?date_min=2026-03-01&date_max=2026-04-01&include=meal_category,meal_recipe
-Authorization: Basic <base64_token>
+Authorization: Bearer <access_token>
 ```
 
 **Response:**
@@ -1003,7 +986,7 @@ Authorization: Basic <base64_token>
 **Request:**
 ```http
 POST /frames/{frameId}/meals/sittings?date_min=2026-03-01&date_max=2026-04-01&include=meal_category,meal_recipe
-Authorization: Basic <base64_token>
+Authorization: Bearer <access_token>
 Content-Type: application/json
 
 {
@@ -1083,14 +1066,14 @@ Content-Type: application/json
 **Request:**
 ```http
 GET /frames/{frameId}/meals/sittings/{sittingId}/instances?date_min=2026-03-01&date_max=2026-04-01&include=meal_category,meal_recipe
-Authorization: Basic <base64_token>
+Authorization: Bearer <access_token>
 ```
 
 #### Delete Meal Sitting Instance
 **Request:**
 ```http
 DELETE /frames/{frameId}/meals/sittings/{sittingId}/instances/{date}?date_min=2026-03-01&date_max=2026-04-01&include=meal_category,meal_recipe
-Authorization: Basic <base64_token>
+Authorization: Bearer <access_token>
 ```
 
 **Response:**
@@ -1106,8 +1089,17 @@ Authorization: Basic <base64_token>
 }
 ```
 
-#### Update Meal Sitting (Unverified In This HAR)
-No `PUT /frames/{frameId}/meals/sittings/{sittingId}` calls were captured in `ourskylight.com2.har`. Keep this endpoint as unverified until a request/response sample is recorded.
+#### Update Meal Sitting Instance
+**Request** (same body as Create Meal Sitting; verified 2026-12-04):
+```http
+PATCH /frames/{frameId}/meals/sittings/{sittingId}/instances/{date}?date_min={date}&date_max={date+1}&include=meal_category,meal_recipe
+Authorization: Bearer <access_token>
+Content-Type: application/json
+
+{"meal_recipe_id": null, "meal_category_id": "7598420", "add_to_grocery_list": false,
+ "date": "2026-12-22", "summary": "Pizza night", "note": "extra cheese", "rrule": null, "description": null}
+```
+Response: the updated sitting(s), same shape as Get Meal Sittings.
 
 ---
 
@@ -1125,7 +1117,7 @@ Tasks can be either "chores" or "routines" (distinguished by a `routine` boolean
 **Request:**
 ```http
 GET /frames/{frameId}/categories
-Authorization: Basic <base64_token>
+Authorization: Bearer <access_token>
 ```
 
 **Response:**
@@ -1166,7 +1158,7 @@ Authorization: Basic <base64_token>
 **Request:**
 ```http
 GET /frames/{frameId}/reward_points
-Authorization: Basic <base64_token>
+Authorization: Bearer <access_token>
 ```
 
 **Response (plain array, not JSON:API wrapped):**
@@ -1193,7 +1185,7 @@ Authorization: Basic <base64_token>
 **Request:**
 ```http
 GET /frames/{frameId}/task_box/items
-Authorization: Basic <base64_token>
+Authorization: Bearer <access_token>
 ```
 
 **Response:**
@@ -1218,7 +1210,7 @@ Authorization: Basic <base64_token>
 **Request:**
 ```http
 POST /frames/{frameId}/task_box/items
-Authorization: Basic <base64_token>
+Authorization: Bearer <access_token>
 Content-Type: application/json
 
 {
@@ -1233,7 +1225,7 @@ Content-Type: application/json
 **Request:**
 ```http
 PATCH /frames/{frameId}/task_box/items/{itemId}
-Authorization: Basic <base64_token>
+Authorization: Bearer <access_token>
 Content-Type: application/json
 
 {
@@ -1246,7 +1238,7 @@ Content-Type: application/json
 **Request:**
 ```http
 DELETE /frames/{frameId}/task_box/items/{itemId}
-Authorization: Basic <base64_token>
+Authorization: Bearer <access_token>
 ```
 
 ---
@@ -1257,7 +1249,7 @@ Authorization: Basic <base64_token>
 **Request:**
 ```http
 GET /frames/{frameId}/chores?after=2026-03-01&before=2026-03-31&include_late=true&category_id=cat_123
-Authorization: Basic <base64_token>
+Authorization: Bearer <access_token>
 ```
 
 **Query Parameters:**
@@ -1270,7 +1262,7 @@ Authorization: Basic <base64_token>
 **Request:**
 ```http
 POST /frames/{frameId}/chores/create_multiple
-Authorization: Basic <base64_token>
+Authorization: Bearer <access_token>
 Content-Type: application/json
 
 {
@@ -1281,21 +1273,22 @@ Content-Type: application/json
   "emoji_icon": "🧹",
   "reward_points": 10,
   "start_time": "09:00",
-  "recurrence_set": "RRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=SA",
+  "recurrence_set": ["RRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=SA"],
   "recurring_until": "2026-06-30"
 }
 ```
 
 **Notes:**
 - `category_ids` array — creates one chore per category (profile)
-- `recurrence_set` uses RRULE format
+- `recurrence_set` is an **array** of RRULE strings. A bare string is rejected (422), and a bare string with `recurring_until` returns 500.
+- Don't put `UNTIL` in the rule (the API then demands `recurring_until`); send `recurring_until` and the server appends `UNTIL` itself.
 - `start_time` is optional (HH:MM)
 
 #### Update Chore
 **Request:**
 ```http
 PUT /frames/{frameId}/chores/{choreId}
-Authorization: Basic <base64_token>
+Authorization: Bearer <access_token>
 Content-Type: application/json
 
 {
@@ -1313,32 +1306,35 @@ Content-Type: application/json
 **Chore ID formats:**
 - Non-recurring: numeric series ID (e.g., `72279767`)
 - Recurring instance: composite `{series}-{date}` or `{series}-{date}-{time}` (e.g., `72279767-2026-03-21`)
+- The first occurrence of a repeating chore has the bare series ID
 
 **Notes:**
-- PUT sends the full chore object (not partial update)
+- A partial body works; only the fields sent change
 - Key use case: rescheduling by changing `start` date
+- Updating one occurrence of a repeating chore splits the series: that occurrence and every later one become a new series (new ID) with the change
 
 #### Complete Chore
 **Request:**
 ```http
 PUT /frames/{frameId}/chores/{choreId}
-Authorization: Basic <base64_token>
+Authorization: Bearer <access_token>
 Content-Type: application/json
 
 {
   "status": "complete"
 }
 ```
+`{"status": "pending"}` marks it not done again.
 
 #### Delete Chore
 **Request:**
 ```http
 DELETE /frames/{frameId}/chores/{choreId}?apply_to=one
-Authorization: Basic <base64_token>
+Authorization: Bearer <access_token>
 ```
 
 **Query Parameters:**
-- `apply_to`: `one` (single instance) or `all` (entire series)
+- `apply_to`: `one` (single instance) or `all` (entire series). Repeating chores only: for a one-time chore the API returns 400 "one-time chores should not have a value for apply_to", so omit it.
 
 ---
 
