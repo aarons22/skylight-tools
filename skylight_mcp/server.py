@@ -40,11 +40,13 @@ def get_list_items(frame_id: Optional[str] = None, list_id: Optional[str] = None
 def create_list_item(
     name: str,
     checked: bool = False,
+    section: Optional[str] = None,
     frame_id: Optional[str] = None,
     list_id: Optional[str] = None,
     list_name: Optional[str] = None,
 ) -> Dict[str, Any]:
-    return _client().create_list_item(frame_id, list_id, list_name, name, checked)
+    """Add an item to a list (by list_id or exact list_name)."""
+    return _client().create_list_item(frame_id, list_id, list_name, name, checked, section)
 
 
 @mcp.tool()
@@ -52,11 +54,13 @@ def update_list_item(
     item_id: str,
     name: Optional[str] = None,
     checked: Optional[bool] = None,
+    section: Optional[str] = None,
     frame_id: Optional[str] = None,
     list_id: Optional[str] = None,
     list_name: Optional[str] = None,
 ) -> Dict[str, Any]:
-    return _client().update_list_item(frame_id, list_id, list_name, item_id, name, checked)
+    """Rename, check/uncheck, or move a list item to a section."""
+    return _client().update_list_item(frame_id, list_id, list_name, item_id, name, checked, section)
 
 
 @mcp.tool()
@@ -182,8 +186,8 @@ def complete_chore(chore_id: str, frame_id: Optional[str] = None) -> Dict[str, A
 
 
 @mcp.tool()
-def delete_chore(chore_id: str, apply_to: str = "one", frame_id: Optional[str] = None) -> Dict[str, Any]:
-    """Delete a chore instance or entire series. apply_to: 'one' or 'all'."""
+def delete_chore(chore_id: str, apply_to: Optional[str] = None, frame_id: Optional[str] = None) -> Dict[str, Any]:
+    """Delete a chore. For a recurring instance (composite ID), apply_to is 'one' (default) or 'all'; it is ignored for one-time chores."""
     return _client().delete_chore(frame_id, chore_id, apply_to)
 
 
@@ -231,7 +235,8 @@ def add_recipe_to_grocery_list(recipe_id: str, frame_id: Optional[str] = None) -
 
 
 @mcp.tool()
-def get_meal_sittings(frame_id: Optional[str], date_min: date, date_max: date) -> Dict[str, Any]:
+def get_meal_sittings(date_min: date, date_max: date, frame_id: Optional[str] = None) -> Dict[str, Any]:
+    """Meal sittings from date_min through date_max (inclusive)."""
     return _client().get_meal_sittings(frame_id, date_min, date_max)
 
 
@@ -290,10 +295,55 @@ def update_meal_sitting(
 @mcp.tool()
 def delete_meal_sitting(
     sitting_id: str,
-    date_value: Optional[date] = None,
+    date_value: date,
     frame_id: Optional[str] = None,
 ) -> Dict[str, Any]:
+    """Delete the instance of a meal sitting on date_value."""
     return _client().delete_meal_sitting(frame_id, sitting_id, date_value)
+
+
+@mcp.tool()
+def delete_meal_recipe(recipe_id: str, frame_id: Optional[str] = None) -> Dict[str, Any]:
+    """Delete a meal recipe from the recipe bank."""
+    return _client().delete_meal_recipe(frame_id, recipe_id)
+
+
+@mcp.tool()
+def get_user() -> Dict[str, Any]:
+    """Get the signed-in user's profile."""
+    return _client().get_user()
+
+
+@mcp.tool()
+def get_frame(frame_id: Optional[str] = None) -> Dict[str, Any]:
+    """Get a frame's details, including its timezone and enabled features."""
+    return _client().get_frame(frame_id)
+
+
+@mcp.tool()
+def get_devices(frame_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    """List physical devices attached to a frame."""
+    return _client().get_devices(frame_id)
+
+
+@mcp.tool()
+def get_source_calendars(frame_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    """List calendars connected to a frame."""
+    return _client().get_source_calendars(frame_id)
+
+
+@mcp.tool()
+def get_calendar_events(
+    date_min: date, date_max: date, timezone: Optional[str] = None, frame_id: Optional[str] = None
+) -> Dict[str, Any]:
+    """Calendar events from date_min through date_max (inclusive). timezone is an IANA name."""
+    return _client().get_calendar_events(frame_id, date_min, date_max, timezone)
+
+
+@mcp.tool()
+def get_rewards(frame_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    """List the reward catalog for a frame."""
+    return _client().get_rewards(frame_id)
 
 
 def main() -> None:

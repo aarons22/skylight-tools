@@ -2,45 +2,179 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import secrets
 import time
+from base64 import urlsafe_b64encode
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
+
+
+APP_URL = "https://app.ourskylight.com"
+OAUTH_URL = f"{APP_URL}/oauth/token"
+CLIENT_ID = "skylight-mobile"
+REDIRECT_URI = "https://ourskylight.com/welcome"
+USER_AGENT = "SkylightMobile (web)"
+DEFAULT_TOKEN_TTL = 86400
+
+
+class SkylightLoginError(ValueError):
+    """Skylight rejected the email and password (or needs a step we can't do)."""
 
 
 @dataclass
 class SkylightAuth:
     access_token: str
     refresh_token: str
+    expires_in: int = DEFAULT_TOKEN_TTL
+
+
+def _auth_from_token_response(data: Dict[str, Any], fallback_refresh: str = "") -> SkylightAuth:
+    if not data.get("access_token"):
+        raise ValueError("Skylight token response is missing an access token")
+    return SkylightAuth(
+        access_token=data["access_token"],
+        refresh_token=data.get("refresh_token") or fallback_refresh,
+        expires_in=int(data.get("expires_in") or DEFAULT_TOKEN_TTL),
+    )
+
+
+def login(email: str, password: str, *, timeout: float = 15.0) -> SkylightAuth:
+    """Sign in with email/password through Skylight's web OAuth (PKCE) flow.
+
+    Uses its own cookie jar, so concurrent logins never share a session.
+    Raises SkylightLoginError when Skylight doesn't accept the credentials.
+    """
+    code_verifier = secrets.token_urlsafe(48)
+    code_challenge = urlsafe_b64encode(sha256(code_verifier.encode()).digest()).rstrip(b"=").decode()
+    headers = {"User-Agent": USER_AGENT}
+    with httpx.Client(timeout=timeout, headers=headers) as http:
+        login_page = http.get(f"{APP_URL}/auth/session/new")
+        login_page.raise_for_status()
+        match = re.search(r'<meta name="csrf-token" content="([^"]+)"', login_page.text)
+        if not match:
+            raise ValueError("Could not find the Skylight login token")
+
+        session = http.post(
+            f"{APP_URL}/auth/session",
+            data={"authenticity_token": match.group(1), "email": email, "password": password},
+            headers={"Referer": f"{APP_URL}/auth/session/new"},
+            follow_redirects=False,
+        )
+        location = session.headers.get("Location", "")
+        if session.status_code in (401, 403, 422) or location.rstrip("/").endswith("/auth/session/new"):
+            raise SkylightLoginError("Skylight didn't accept that email and password.")
+        if session.status_code >= 400:
+            session.raise_for_status()
+        if session.status_code in (301, 302, 303, 307, 308) and "success" not in location:
+            raise SkylightLoginError(
+                "Skylight asked for an extra sign-in step (such as two-factor verification), which isn't supported."
+            )
+
+        authorize = http.get(
+            f"{APP_URL}/oauth/authorize",
+            params={
+                "client_id": CLIENT_ID,
+                "redirect_uri": REDIRECT_URI,
+                "response_type": "code",
+                "scope": "everything",
+                "code_challenge": code_challenge,
+                "code_challenge_method": "S256",
+            },
+            follow_redirects=False,
+        )
+        code = ""
+        for _ in range(10):
+            location = authorize.headers.get("Location", "")
+            code = parse_qs(urlparse(location).query).get("code", [""])[0]
+            if code:
+                break
+            if not location or authorize.status_code not in (301, 302, 303, 307, 308):
+                raise SkylightLoginError("Skylight login did not return an authorization code; check credentials")
+            if location.rstrip("/").endswith("/auth/session/new"):
+                raise SkylightLoginError("Skylight didn't accept that email and password.")
+            authorize = http.get(urljoin(str(authorize.request.url), location), follow_redirects=False)
+        if not code:
+            raise ValueError("Skylight login redirected too many times")
+
+        token_response = http.post(
+            OAUTH_URL,
+            data={
+                "grant_type": "authorization_code",
+                "client_id": CLIENT_ID,
+                "code": code,
+                "redirect_uri": REDIRECT_URI,
+                "scope": "everything",
+                "code_verifier": code_verifier,
+            },
+        )
+        token_response.raise_for_status()
+        return _auth_from_token_response(token_response.json())
+
+
+def refresh(refresh_token: str, *, timeout: float = 15.0) -> SkylightAuth:
+    """Exchange a refresh token for a new token pair.
+
+    Skylight rotates refresh tokens: the one passed in is revoked once this succeeds.
+    """
+    resp = httpx.post(
+        OAUTH_URL,
+        data={
+            "grant_type": "refresh_token",
+            "client_id": CLIENT_ID,
+            "refresh_token": refresh_token,
+            "scope": "everything",
+        },
+        headers={"User-Agent": USER_AGENT},
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    return _auth_from_token_response(resp.json(), fallback_refresh=refresh_token)
+
+
+class SkylightAPIError(RuntimeError):
+    """A Skylight API call failed; the message includes Skylight's error text."""
+
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class SkylightClient:
-    BASE_URL = "https://app.ourskylight.com/api"
-    OAUTH_URL = "https://app.ourskylight.com/oauth/token"
-    CLIENT_ID = "skylight-mobile"
+    BASE_URL = f"{APP_URL}/api"
 
     def __init__(
         self,
-        email: str,
-        password: str,
-        token_cache_path: Path,
+        email: str = "",
+        password: str = "",
+        token_cache_path: Optional[Path] = None,
         default_frame_id: Optional[str] = None,
+        *,
+        access_token: Optional[str] = None,
     ) -> None:
+        """Either sign in with email/password (cached at token_cache_path), or use an
+        existing ``access_token`` (as the hosted server does)."""
         self.email = email
         self.password = password
         self.token_cache_path = token_cache_path
         self.default_frame_id = default_frame_id
-        self._auth: Optional[SkylightAuth] = None
-        self._client = httpx.Client(timeout=15.0)
+        self._auth: Optional[SkylightAuth] = (
+            SkylightAuth(access_token=access_token, refresh_token="") if access_token else None
+        )
+        self._static_token = bool(access_token)
+        self._client = httpx.Client(timeout=20.0)
         self._frames_cache: Optional[List[Dict[str, Any]]] = None
         self._lists_cache: Optional[List[Dict[str, Any]]] = None
         self._categories_cache: Optional[List[Dict[str, Any]]] = None
 
     def _load_cached_token(self) -> Optional[SkylightAuth]:
-        if not self.token_cache_path.exists():
+        if not self.token_cache_path or not self.token_cache_path.exists():
             return None
         try:
             data = json.loads(self.token_cache_path.read_text())
@@ -58,50 +192,46 @@ class SkylightClient:
         except Exception:
             return None
 
-    def _cache_token(self, auth: SkylightAuth, expires_in: int = 7200) -> None:
+    def _cache_token(self, auth: SkylightAuth) -> None:
+        if not self.token_cache_path:
+            return
         payload = {
             "email": self.email,
             "access_token": auth.access_token,
             "refresh_token": auth.refresh_token,
-            "expires_at": int(time.time()) + expires_in,
+            "expires_at": int(time.time()) + auth.expires_in,
         }
         self.token_cache_path.write_text(json.dumps(payload))
         os.chmod(self.token_cache_path, 0o600)
 
     def _do_refresh(self, refresh_token: str) -> Optional[SkylightAuth]:
+        if not refresh_token:
+            return None
         try:
-            resp = self._client.post(
-                self.OAUTH_URL,
-                data={
-                    "grant_type": "refresh_token",
-                    "client_id": self.CLIENT_ID,
-                    "refresh_token": refresh_token,
-                    "scope": "everything",
-                },
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            auth = SkylightAuth(
-                access_token=data["access_token"],
-                refresh_token=data.get("refresh_token", refresh_token),
-            )
-            self._cache_token(auth, expires_in=data.get("expires_in", 7200))
-            return auth
+            auth = refresh(refresh_token)
         except Exception:
             return None
+        self._cache_token(auth)
+        return auth
+
+    def _do_login(self) -> SkylightAuth:
+        auth = login(self.email, self.password)
+        self._cache_token(auth)
+        return auth
 
     def _ensure_auth(self) -> SkylightAuth:
         if self._auth:
+            return self._auth
+        token = os.getenv("SKYLIGHT_TOKEN")
+        if token:
+            self._auth = SkylightAuth(access_token=token, refresh_token="")
             return self._auth
         cached = self._load_cached_token()
         if cached:
             self._auth = cached
             return cached
-        raise ValueError(
-            "No valid Skylight token found. Log in via the Skylight web app, then export the "
-            "Bearer token to SKYLIGHT_TOKEN or update the token cache at "
-            f"{self.token_cache_path}."
-        )
+        self._auth = self._do_login()
+        return self._auth
 
     def _request(
         self,
@@ -116,12 +246,14 @@ class SkylightClient:
             "Accept": "application/json",
             "Content-Type": "application/json",
             "Authorization": f"Bearer {auth.access_token}",
-            "User-Agent": "SkylightMobile (web)",
+            "User-Agent": USER_AGENT,
         }
 
         resp = self._client.request(method, url, json=json_body, params=params, headers=headers)
 
-        if resp.status_code == 401:
+        if resp.status_code == 401 and self._static_token:
+            raise SkylightAPIError(401, "Skylight rejected the sign-in token; reconnect the Skylight connector.")
+        if resp.status_code == 401 and self.token_cache_path:
             # Token expired — attempt refresh and retry once
             data = json.loads(self.token_cache_path.read_text()) if self.token_cache_path.exists() else {}
             refreshed = self._do_refresh(data.get("refresh_token", ""))
@@ -134,7 +266,12 @@ class SkylightClient:
                 if self.token_cache_path.exists():
                     self.token_cache_path.unlink()
 
-        resp.raise_for_status()
+        if resp.status_code >= 400:
+            detail = resp.text.strip()[:300]
+            raise SkylightAPIError(
+                resp.status_code,
+                f"Skylight API {method} {endpoint} failed with HTTP {resp.status_code}" + (f": {detail}" if detail else ""),
+            )
         if not resp.text.strip():
             return {}
         return resp.json()
@@ -193,89 +330,51 @@ class SkylightClient:
     def get_list_items(self, frame_id: Optional[str], list_id: Optional[str], list_name: Optional[str]) -> List[Dict[str, Any]]:
         frame_id = self.resolve_frame_id(frame_id)
         list_id = self.resolve_list_id(frame_id, list_id, list_name)
+        result = self._request("GET", f"/frames/{frame_id}/lists/{list_id}/list_items")
+        return _data_list(result)
 
-        # Prefer /items endpoint (documented). Fallback to /lists/{id} included.
-        try:
-            result = self._request("GET", f"/frames/{frame_id}/lists/{list_id}/items")
-            if isinstance(result, dict) and isinstance(result.get("data"), list):
-                return result["data"]
-        except httpx.HTTPStatusError:
-            pass
-
-        result = self._request("GET", f"/frames/{frame_id}/lists/{list_id}")
-        included = result.get("included", []) if isinstance(result, dict) else []
-        items = [item for item in included if item.get("type") in ("list_item", "list_items")]
-        return items
-
-    def create_list_item(self, frame_id: Optional[str], list_id: Optional[str], list_name: Optional[str], name: str, checked: bool = False) -> Dict[str, Any]:
+    def create_list_item(
+        self,
+        frame_id: Optional[str],
+        list_id: Optional[str],
+        list_name: Optional[str],
+        name: str,
+        checked: bool = False,
+        section: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Add an item. The API takes flat ``label``/``status`` fields (not JSON:API)."""
         frame_id = self.resolve_frame_id(frame_id)
         list_id = self.resolve_list_id(frame_id, list_id, list_name)
-        # Try documented JSON:API name/checked first
-        payloads = [
-            {
-                "endpoint": f"/frames/{frame_id}/lists/{list_id}/items",
-                "payload": {
-                    "data": {
-                        "type": "list_items",
-                        "attributes": {"name": name, "checked": checked},
-                    }
-                },
-            },
-            {
-                "endpoint": f"/frames/{frame_id}/lists/{list_id}/list_items",
-                "payload": {
-                    "data": {
-                        "type": "list_item",
-                        "attributes": {
-                            "label": name,
-                            "status": "completed" if checked else "pending",
-                            "section": None,
-                            "position": 1,
-                        },
-                    }
-                },
-            },
-            {
-                "endpoint": f"/frames/{frame_id}/lists/{list_id}/list_items",
-                "payload": {
-                    "list_item": {
-                        "label": name,
-                        "status": "completed" if checked else "pending",
-                    }
-                },
-            },
-        ]
-        last_err: Optional[Exception] = None
-        for attempt in payloads:
-            try:
-                return self._request("POST", attempt["endpoint"], attempt["payload"])
-            except httpx.HTTPStatusError as exc:
-                last_err = exc
-                continue
-        if last_err:
-            raise last_err
-        raise ValueError("Failed to create list item")
+        payload: Dict[str, Any] = {"label": name, "status": "completed" if checked else "pending"}
+        if section:
+            payload["section"] = section
+        return self._request("POST", f"/frames/{frame_id}/lists/{list_id}/list_items", payload)
 
-    def update_list_item(self, frame_id: Optional[str], list_id: Optional[str], list_name: Optional[str], item_id: str, name: Optional[str], checked: Optional[bool]) -> Dict[str, Any]:
+    def update_list_item(
+        self,
+        frame_id: Optional[str],
+        list_id: Optional[str],
+        list_name: Optional[str],
+        item_id: str,
+        name: Optional[str],
+        checked: Optional[bool],
+        section: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Rename, move to a section, or (un)check an item.
+
+        The API silently ignores a JSON:API ``name``/``checked`` body; it needs flat
+        ``label``/``status`` fields.
+        """
         frame_id = self.resolve_frame_id(frame_id)
         list_id = self.resolve_list_id(frame_id, list_id, list_name)
-        attrs: Dict[str, Any] = {}
+        body: Dict[str, Any] = {}
         if name is not None:
-            attrs["name"] = name
+            body["label"] = name
         if checked is not None:
-            attrs["checked"] = checked
-        payload = {"data": {"type": "list_items", "id": item_id, "attributes": attrs}}
-        try:
-            return self._request("PATCH", f"/frames/{frame_id}/lists/{list_id}/items/{item_id}", payload)
-        except httpx.HTTPStatusError:
-            # Fallback to app-style payload
-            status = None if checked is None else ("completed" if checked else "pending")
-            body: Dict[str, Any] = {}
-            if name is not None:
-                body["label"] = name
-            if status is not None:
-                body["status"] = status
-            return self._request("PUT", f"/frames/{frame_id}/lists/{list_id}/list_items/{item_id}", body)
+            body["status"] = "completed" if checked else "pending"
+        if section is not None:
+            body["section"] = section or None
+        return self._request("PATCH", f"/frames/{frame_id}/lists/{list_id}/list_items/{item_id}", body)
 
     def delete_list_items(self, frame_id: Optional[str], list_id: Optional[str], list_name: Optional[str], ids: List[str]) -> Dict[str, Any]:
         frame_id = self.resolve_frame_id(frame_id)
@@ -396,7 +495,7 @@ class SkylightClient:
         start: str = "",
         routine: bool = False,
         start_time: Optional[str] = None,
-        recurrence_set: Optional[str] = None,
+        recurrence_set: Optional[Any] = None,
         emoji_icon: Optional[str] = None,
         recurring_until: Optional[str] = None,
         reward_points: Optional[int] = None,
@@ -416,7 +515,7 @@ class SkylightClient:
         if start_time is not None:
             payload["start_time"] = start_time
         if recurrence_set is not None:
-            payload["recurrence_set"] = recurrence_set
+            payload["recurrence_set"] = _rrule_list(recurrence_set)
         if emoji_icon is not None:
             payload["emoji_icon"] = emoji_icon
         if recurring_until is not None:
@@ -455,7 +554,7 @@ class SkylightClient:
         if start_time is not None:
             payload["start_time"] = start_time
         if recurrence_set is not None:
-            payload["recurrence_set"] = recurrence_set
+            payload["recurrence_set"] = _rrule_list(recurrence_set)
         if recurring_until is not None:
             payload["recurring_until"] = recurring_until
         if routine is not None:
@@ -471,10 +570,24 @@ class SkylightClient:
         return self._request("PUT", f"/frames/{frame_id}/chores/{chore_id}", {"status": "complete"})
 
     def delete_chore(
-        self, frame_id: Optional[str] = None, chore_id: str = "", apply_to: str = "one"
+        self, frame_id: Optional[str] = None, chore_id: str = "", apply_to: Optional[str] = "one"
     ) -> Dict[str, Any]:
+        """Delete a chore.
+
+        ``apply_to`` ("one" or "all") applies to repeating chores; the API rejects it
+        for one-time chores (HTTP 400), so it is retried without it. Note the first
+        occurrence of a repeating chore has a bare numeric ID, like a one-time chore.
+        """
         frame_id = self.resolve_frame_id(frame_id)
-        return self._request("DELETE", f"/frames/{frame_id}/chores/{chore_id}", params={"apply_to": apply_to})
+        path = f"/frames/{frame_id}/chores/{chore_id}"
+        if not apply_to:
+            return self._request("DELETE", path)
+        try:
+            return self._request("DELETE", path, params={"apply_to": apply_to})
+        except SkylightAPIError as exc:
+            if exc.status_code == 400 and "apply_to" in str(exc):
+                return self._request("DELETE", path)
+            raise
 
     # ---- Reward Points ----
     def get_reward_points(self, frame_id: Optional[str] = None) -> Any:
@@ -546,10 +659,15 @@ class SkylightClient:
         return self._request("POST", f"/frames/{frame_id}/meals/recipes/{recipe_id}/add_to_grocery_list")
 
     def get_meal_sittings(self, frame_id: Optional[str], date_min: date, date_max: date) -> Dict[str, Any]:
+        """Sittings from date_min through date_max, inclusive.
+
+        The API treats ``date_max`` as exclusive (date_min == date_max returns
+        nothing), so one day is added before sending it.
+        """
         frame_id = self.resolve_frame_id(frame_id)
         params = {
             "date_min": date_min.isoformat(),
-            "date_max": date_max.isoformat(),
+            "date_max": (date_max + timedelta(days=1)).isoformat(),
             "include": "meal_category,meal_recipe",
         }
         return self._request("GET", f"/frames/{frame_id}/meals/sittings", params=params)
@@ -584,7 +702,7 @@ class SkylightClient:
             payload["summary"] = summary
         params = {
             "date_min": date_value.isoformat(),
-            "date_max": date_value.isoformat(),
+            "date_max": (date_value + timedelta(days=1)).isoformat(),
             "include": "meal_category,meal_recipe",
         }
         return self._request("POST", f"/frames/{frame_id}/meals/sittings", payload, params=params)
@@ -618,33 +736,89 @@ class SkylightClient:
         else:
             payload["summary"] = summary
 
-        # Try instance-based update first
         params = {
             "date_min": date_value.isoformat(),
-            "date_max": date_value.isoformat(),
+            "date_max": (date_value + timedelta(days=1)).isoformat(),
             "include": "meal_category,meal_recipe",
         }
-        try:
-            return self._request(
-                "PATCH",
-                f"/frames/{frame_id}/meals/sittings/{sitting_id}/instances/{date_value.isoformat()}",
-                payload,
-                params=params,
-            )
-        except httpx.HTTPStatusError:
-            return self._request("PATCH", f"/frames/{frame_id}/meals/sittings/{sitting_id}", payload)
+        return self._request(
+            "PATCH",
+            f"/frames/{frame_id}/meals/sittings/{sitting_id}/instances/{date_value.isoformat()}",
+            payload,
+            params=params,
+        )
 
-    def delete_meal_sitting(self, frame_id: Optional[str], sitting_id: str, date_value: Optional[date]) -> Dict[str, Any]:
+    def delete_meal_sitting(self, frame_id: Optional[str], sitting_id: str, date_value: date) -> Dict[str, Any]:
+        """Delete one dated instance of a meal sitting (the only supported delete)."""
         frame_id = self.resolve_frame_id(frame_id)
-        if date_value:
-            params = {
-                "date_min": date_value.isoformat(),
-                "date_max": date_value.isoformat(),
-                "include": "meal_category,meal_recipe",
-            }
-            return self._request(
-                "DELETE",
-                f"/frames/{frame_id}/meals/sittings/{sitting_id}/instances/{date_value.isoformat()}",
-                params=params,
-            )
-        return self._request("DELETE", f"/frames/{frame_id}/meals/sittings/{sitting_id}")
+        params = {
+            "date_min": date_value.isoformat(),
+            "date_max": (date_value + timedelta(days=1)).isoformat(),
+            "include": "meal_category,meal_recipe",
+        }
+        return self._request(
+            "DELETE",
+            f"/frames/{frame_id}/meals/sittings/{sitting_id}/instances/{date_value.isoformat()}",
+            params=params,
+        )
+
+    def delete_meal_recipe(self, frame_id: Optional[str], recipe_id: str) -> Dict[str, Any]:
+        frame_id = self.resolve_frame_id(frame_id)
+        return self._request("DELETE", f"/frames/{frame_id}/meals/recipes/{recipe_id}")
+
+    # ---- Account, frames, devices, calendar ----
+    def get_user(self) -> Dict[str, Any]:
+        return self._request("GET", "/user")
+
+    def get_plus_access(self) -> Dict[str, Any]:
+        return self._request("GET", "/plus_access")
+
+    def get_frame(self, frame_id: Optional[str] = None) -> Dict[str, Any]:
+        frame_id = self.resolve_frame_id(frame_id)
+        return self._request("GET", f"/frames/{frame_id}")
+
+    def get_devices(self, frame_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        frame_id = self.resolve_frame_id(frame_id)
+        return _data_list(self._request("GET", f"/frames/{frame_id}/devices"))
+
+    def get_source_calendars(self, frame_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        frame_id = self.resolve_frame_id(frame_id)
+        return _data_list(self._request("GET", f"/frames/{frame_id}/source_calendars"))
+
+    def get_calendar_events(
+        self,
+        frame_id: Optional[str],
+        date_min: date,
+        date_max: date,
+        timezone: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Events from date_min through date_max, inclusive (``date_max`` is exclusive in the API)."""
+        frame_id = self.resolve_frame_id(frame_id)
+        params: Dict[str, Any] = {
+            "date_min": date_min.isoformat(),
+            "date_max": (date_max + timedelta(days=1)).isoformat(),
+        }
+        if timezone:
+            params["timezone"] = timezone
+        return self._request("GET", f"/frames/{frame_id}/calendar_events", params=params)
+
+    def get_rewards(self, frame_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        frame_id = self.resolve_frame_id(frame_id)
+        return _data_list(self._request("GET", f"/frames/{frame_id}/rewards"))
+
+
+def _rrule_list(recurrence_set: Any) -> List[str]:
+    """The chores API wants ``recurrence_set`` as a JSON array of RRULE strings; a
+    bare string is rejected (422), and with ``recurring_until`` it causes a 500."""
+    if isinstance(recurrence_set, (list, tuple)):
+        return [str(r) for r in recurrence_set]
+    return [str(recurrence_set)]
+
+
+def _data_list(result: Any) -> List[Dict[str, Any]]:
+    """Return the resources of a ``{data: [...]}`` or raw-list response."""
+    if isinstance(result, dict) and isinstance(result.get("data"), list):
+        return result["data"]
+    if isinstance(result, list):
+        return result
+    return []
