@@ -24,3 +24,6 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["skylight_mcp*"]
+
+[tool.setuptools.package-data]
+skylight_mcp = ["assets/*.png"]

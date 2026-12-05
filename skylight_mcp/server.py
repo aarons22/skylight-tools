@@ -7,8 +7,9 @@ from fastmcp import FastMCP
 
 from .client import SkylightClient
 from .config import get_settings, token_cache_path
+from .icon import server_icons
 
-mcp = FastMCP("skylight")
+mcp = FastMCP("skylight", icons=server_icons())
 
 
 def _client() -> SkylightClient:

@@ -26,6 +26,7 @@ from pydantic import Field
 
 from . import tasks
 from .client import SkylightAPIError, SkylightClient
+from .icon import server_icons
 from .oauth import ACCOUNT_CLAIM, SKYLIGHT_TOKEN_CLAIM, SkylightOAuthProvider
 
 logging.getLogger("skylight_mcp").setLevel(logging.INFO)
@@ -38,6 +39,7 @@ auth = SkylightOAuthProvider(
 mcp = FastMCP(
     "Unofficial Skylight MCP",
     auth=auth,
+    icons=server_icons(),
     instructions=(
         "Unofficial connector for the Skylight Calendar (family calendar, chores, lists, rewards and"
         " meal planning). It is not made, endorsed or supported by Skylight, and it uses Skylight's"
