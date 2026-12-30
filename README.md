@@ -267,7 +267,7 @@ Use it with any OpenAPI-compatible tooling — code generators, HTTP clients, or
 
 ### Updating the OpenAPI spec
 
-`openapi.yaml` is the source of truth. When it changes, regenerate the Go CLI using [commandspec](https://github.com/theaiteam-dev/commandspec), then reapply the hand-written customizations listed in `CLAUDE.md`. Do not edit `skylight/cmd/` files directly.
+`openapi.yaml` is the source of truth. When it changes, regenerate the Go CLI using [commandspec](https://github.com/theaiteam-dev/commandspec), then reapply the hand-written customizations listed in `AGENTS.md`. Do not edit `skylight/cmd/` files directly.
 
 The Python MCP (`skylight_mcp/`) is edited directly — it is not generated.
 
